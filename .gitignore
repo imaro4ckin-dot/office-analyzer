@@ -4,9 +4,18 @@
 # Model artifacts (large binaries — regenerate with: python backend.py)
 models/
 
-# Generated plots
+# Generated plots (keep the 9 course diagnostic PNGs tracked for cloud deploy)
 *.png
 *.html
+!eda_line_counts.png
+!clustering_elbow.png
+!clusters_pca_static.png
+!knn_tuning.png
+!learning_curve.png
+!confusion_matrices.png
+!roc_curves.png
+!pr_curves.png
+!permutation_importance.png
 
 # Python
 __pycache__/

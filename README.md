@@ -1,5 +1,7 @@
 # Who Said It? — The Office NLP Classifier (Dunder Mifflin Documentary Studio)
 
+**Live Demo:** [https://thats-what-she-said.streamlit.app/](https://thats-what-she-said.streamlit.app/)
+
 A **100% pure trained Machine Learning** NLP application that predicts which character from *The Office (US)* said any given line of dialogue across the **Top-8 Scranton speakers** (`Michael`, `Dwight`, `Jim`, `Pam`, `Andy`, `Kevin`, `Angela`, `Oscar`), clusters dialogue into conversational vibes using **SVD + K-Means**, recommends similar real show quotes via **Content-Based Cosine Similarity**, and presents everything inside a custom *Dunder Mifflin* Streamlit web studio.
 
 > **Pure ML Guarantee:** Every character prediction comes strictly from trained ML models (`Logistic Regression`, `Calibrated SVM`, `Complement Naive Bayes`, `KNN`, `Random Forest`, `Hard/Soft Voting`, and `Stacked XGBoost`). The Cosine Similarity Quote Recommender is strictly informational and **never** overrides or leaks into classification.
@@ -101,7 +103,7 @@ This downloads and merges both datasets (`63,968` raw lines → `37,616` dedupli
 ```bash
 streamlit run app.py
 ```
-Open **http://localhost:8501** in your browser.
+Open **http://localhost:8501** in your browser, or try the hosted deployment directly at [https://thats-what-she-said.streamlit.app/](https://thats-what-she-said.streamlit.app/).
 
 ### 3. Use the Python Inference API Directly
 ```python

@@ -10,13 +10,22 @@ import html
 import io
 import os
 import random
+import subprocess
+import sys
+import threading
 from typing import Any
 
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from backend import load_artifacts, predict, predict_script
+from backend import (
+    BASE_DIR,
+    artifacts_ready,
+    load_artifacts,
+    predict,
+    predict_script,
+)
 from ui_data import (
     COURSE_CONCEPTS,
     DIAGNOSTIC_PLOTS,
@@ -461,11 +470,94 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 # ---------------------------------------------------------------------------
 
 @st.cache_resource
+def _get_train_lock() -> threading.Lock:
+    return threading.Lock()
+
+
+@st.cache_resource
 def get_artifacts():
     try:
         return load_artifacts()
     except FileNotFoundError:
         return None
+
+
+def ensure_artifacts() -> bool:
+    """Ensure trained ML artifacts exist; auto-bootstrap once on fresh cloud deploy."""
+    if artifacts_ready():
+        return True
+
+    lock = _get_train_lock()
+    with lock:
+        if artifacts_ready():
+            return True
+
+        plots_present = all(
+            os.path.exists(os.path.join(BASE_DIR, p["file"]))
+            for p in DIAGNOSTIC_PLOTS
+        )
+        cmd = [sys.executable, os.path.join(BASE_DIR, "backend.py"), "--single-thread"]
+        if plots_present:
+            cmd.append("--no-plots")
+
+        with st.status(
+            "📎 First-time setup: Training Dunder Mifflin pure-ML models (~60s)...",
+            expanded=True,
+        ) as status:
+            log_box = st.empty()
+            tail_lines: list[str] = []
+            try:
+                with subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                    cwd=BASE_DIR,
+                ) as proc:
+                    if proc.stdout is not None:
+                        for raw_line in proc.stdout:
+                            line = raw_line.strip()
+                            if line:
+                                tail_lines.append(line)
+                                tail_lines = tail_lines[-25:]
+                                log_box.markdown(f"**Status:** `{line}`")
+                    rc = proc.wait()
+
+                if rc == 0 and artifacts_ready():
+                    status.update(
+                        label="✅ All pure-ML models trained and ready!",
+                        state="complete",
+                        expanded=False,
+                    )
+                    get_artifacts.clear()
+                    return True
+
+                status.update(
+                    label="⚠️ Automatic model setup failed.",
+                    state="error",
+                    expanded=True,
+                )
+                st.error(f"Training subprocess exited with code {rc}.")
+                if tail_lines:
+                    with st.expander("Setup logs", expanded=True):
+                        st.code("\n".join(tail_lines))
+                if st.button("🔄 Retry Setup", key="retry_setup_btn"):
+                    st.rerun()
+                return False
+            except Exception as exc:
+                status.update(
+                    label="⚠️ Automatic model setup failed.",
+                    state="error",
+                    expanded=True,
+                )
+                st.error(f"Could not train ML artifacts automatically: {exc}")
+                if tail_lines:
+                    with st.expander("Setup logs", expanded=True):
+                        st.code("\n".join(tail_lines))
+                if st.button("🔄 Retry Setup", key="retry_setup_btn"):
+                    st.rerun()
+                return False
 
 
 def init_session_state() -> None:
@@ -1092,10 +1184,10 @@ def render_analyzer_tab(artifacts: Any) -> None:
 
     if view_mode == "Compare Models":
         fig = build_comparison_bar(result, summary["ordered_chars"])
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
     elif view_mode == "Radar Profile":
         fig = build_radar_chart(result, artifacts.classes_)
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
     else:
         chosen_model = st.radio(
             "Choose model:",
@@ -1121,7 +1213,7 @@ def render_analyzer_tab(artifacts: Any) -> None:
             "Random Forest (SVD-50)": result.get("rf_probs") or result["lr_probs"],
         }
         fig = build_single_model_bar(prob_map[chosen_model], chosen_model)
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
     st.markdown("---")
     st.markdown("#### 🔎 Why Did the AI Guess This? (Word-Level Explainability)")
@@ -1157,7 +1249,7 @@ def render_analyzer_tab(artifacts: Any) -> None:
         st.markdown("".join(pill_html), unsafe_allow_html=True)
 
         fig_contrib = build_contribution_chart(contribs, selected_char)
-        st.plotly_chart(fig_contrib, use_container_width=True)
+        st.plotly_chart(fig_contrib, width="stretch")
 
     if summary["similar_quotes"]:
         st.markdown("---")
@@ -1419,7 +1511,7 @@ def render_script_tab(artifacts: Any) -> None:
                 hovertemplate="<b>%{label}</b><br>Lines: %{value} (%{percent})<extra></extra>",
             ))
             _apply_paper_layout(fig_pie, "Lines per Predicted Speaker", height=350)
-            st.plotly_chart(fig_pie, use_container_width=True)
+            st.plotly_chart(fig_pie, width="stretch")
         else:
             st.info("No classifiable lines in this script.")
 
@@ -1464,7 +1556,7 @@ def render_dna_tab(artifacts: Any) -> None:
                     "Acc (≥6 words)": f"{vals['long_accuracy']:.1%}",
                     "F1 (≥6 words)": f"{vals['long_f1_macro']:.4f}",
                 })
-            st.dataframe(pd.DataFrame(table_rows), hide_index=True, use_container_width=True)
+            st.dataframe(pd.DataFrame(table_rows), hide_index=True, width="stretch")
 
         per_char_f1 = metrics.get("per_character_f1", {})
         if per_char_f1:
@@ -1479,12 +1571,12 @@ def render_dna_tab(artifacts: Any) -> None:
             ))
             fig_f1.update_layout(xaxis=dict(title="Held-Out F1 Score (%)", range=[0, 75], gridcolor="#DFD7C5"))
             _apply_paper_layout(fig_f1, "Per-Character F1 Score (Stacked XGBoost)", height=max(310, 34 * len(per_char_f1) + 70))
-            st.plotly_chart(fig_f1, use_container_width=True)
+            st.plotly_chart(fig_f1, width="stretch")
 
         st.markdown("---")
 
     with st.expander("🎓 Course Lecture Slide Alignment Matrix (100% Syllabus Coverage)", expanded=False):
-        st.dataframe(pd.DataFrame(COURSE_CONCEPTS), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame(COURSE_CONCEPTS), hide_index=True, width="stretch")
 
     st.markdown("#### 🧬 Character Vocabulary Explorer")
     st.caption("Inspect the exact words, bigrams, and trigrams learned by Logistic Regression.")
@@ -1530,7 +1622,7 @@ def render_dna_tab(artifacts: Any) -> None:
         max_pos = max([float(t["weight"]) for t in pos_rev] + [1.0])
         fig_pos.update_layout(xaxis=dict(title="LR Weight", range=[0, max_pos * 1.22], gridcolor="#DFD7C5"))
         _apply_paper_layout(fig_pos, f"Signature Phrases — {selected_char}", height=max(320, 28 * top_k + 90))
-        st.plotly_chart(fig_pos, use_container_width=True)
+        st.plotly_chart(fig_pos, width="stretch")
 
     with c_neg:
         neg_rev = list(reversed(neg_terms))
@@ -1545,7 +1637,7 @@ def render_dna_tab(artifacts: Any) -> None:
         min_neg = min([float(t["weight"]) for t in neg_rev] + [-1.0])
         fig_neg.update_layout(xaxis=dict(title="LR Weight", range=[min_neg * 1.25, 0.2], gridcolor="#DFD7C5"))
         _apply_paper_layout(fig_neg, f"Anti-Signature Phrases — {selected_char}", height=max(320, 28 * top_k + 90))
-        st.plotly_chart(fig_neg, use_container_width=True)
+        st.plotly_chart(fig_neg, width="stretch")
 
     st.markdown("---")
     st.markdown("#### ⚖️ Head-to-Head Vocabulary Tug-of-War")
@@ -1574,11 +1666,11 @@ def render_dna_tab(artifacts: Any) -> None:
         fig_h2h.add_vline(x=0, line_width=1.5, line_color="#161E27")
         fig_h2h.update_layout(xaxis=dict(title=f"← Favors {char_b}   |   Favors {char_a} →", gridcolor="#DFD7C5"))
         _apply_paper_layout(fig_h2h, f"Vocabulary Tug-of-War: {char_a} vs {char_b}", height=460)
-        st.plotly_chart(fig_h2h, use_container_width=True)
+        st.plotly_chart(fig_h2h, width="stretch")
 
     st.markdown("---")
     st.markdown("#### 📊 Evaluation & Course Diagnostics Gallery")
-    available_plots = [p for p in DIAGNOSTIC_PLOTS if os.path.exists(p["file"])]
+    available_plots = [p for p in DIAGNOSTIC_PLOTS if os.path.exists(os.path.join(BASE_DIR, p["file"]))]
     if not available_plots:
         st.info("Diagnostic PNGs are generated when running `python3 backend.py`.")
     else:
@@ -1586,7 +1678,7 @@ def render_dna_tab(artifacts: Any) -> None:
         chosen_plot_title = st.selectbox("Select diagnostic plot:", plot_titles, key="diag_plot_select")
         chosen_plot = next(p for p in available_plots if p["title"] == chosen_plot_title)
         st.caption(f"**Slide Deck: {chosen_plot['category']}** — {chosen_plot['description']}")
-        st.image(chosen_plot["file"], width="stretch")
+        st.image(os.path.join(BASE_DIR, chosen_plot["file"]), width="stretch")
 
 
 # ---------------------------------------------------------------------------
@@ -1595,6 +1687,8 @@ def render_dna_tab(artifacts: Any) -> None:
 
 def main() -> None:
     init_session_state()
+    if not ensure_artifacts():
+        st.stop()
     artifacts = get_artifacts()
 
     if artifacts is None:

@@ -17,22 +17,19 @@ No UI dependencies (no Streamlit, no Plotly).
 
 from __future__ import annotations
 
+import argparse
+import gc
 import json
 import os
 import re
 import warnings
+from collections.abc import Callable
 warnings.filterwarnings("ignore")
 
 import joblib
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import requests
-import seaborn as sns
 import xgboost as xgb
-from datasets import load_dataset
 from scipy.stats import mode as scipy_mode
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.cluster import KMeans
@@ -67,10 +64,41 @@ from sklearn.utils.class_weight import compute_sample_weight
 
 TOP_N_CHARACTERS = 8
 N_CLUSTERS       = 5
-WORD_MAX_FEATS   = 60000
-CHAR_MAX_FEATS   = 60000
+WORD_MAX_FEATS   = 30000
+CHAR_MAX_FEATS   = 25000
 SVD_COMPONENTS   = 50
-MODELS_DIR       = "models"
+BASE_DIR         = os.path.dirname(os.path.abspath(__file__))
+MODELS_DIR       = os.path.join(BASE_DIR, "models")
+
+
+def _import_plotting():
+    """Lazy-import plotting libraries only when generating diagnostic figures."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    return matplotlib, plt, sns
+
+REQUIRED_ARTIFACTS: tuple[str, ...] = (
+    "tfidf_vectorizer.joblib",
+    "label_encoder.joblib",
+    "logistic_regression.joblib",
+    "linear_svc.joblib",
+    "complement_nb.joblib",
+    "knn_model.joblib",
+    "random_forest.joblib",
+    "svd_scaler.joblib",
+    "xgboost_model.joblib",
+    "kmeans_model.joblib",
+    "pca_50.joblib",
+    "quote_index.joblib",
+    "metrics.json",
+)
+
+
+def artifacts_ready(models_dir: str = MODELS_DIR) -> bool:
+    """Return True if all required trained artifacts exist on disk."""
+    return all(os.path.exists(os.path.join(models_dir, fname)) for fname in REQUIRED_ARTIFACTS)
 
 BRIANBUIE_URL = "https://raw.githubusercontent.com/brianbuie/the-office/master/the-office.json"
 
@@ -128,6 +156,8 @@ def _norm_key(speaker: str, clean_line: str) -> tuple[str, str]:
 
 def _fetch_brianbuie_data() -> tuple[pd.DataFrame, dict[tuple[int, int], str]]:
     """Fetch supplementary script lines (including deleted scenes & episode titles)."""
+    import requests
+
     resp = requests.get(BRIANBUIE_URL, timeout=15)
     resp.raise_for_status()
     raw = resp.json()
@@ -169,51 +199,66 @@ def load_data() -> pd.DataFrame:
     Load all splits of HuggingFace `jxm/the_office_lines` and merge extra unique
     lines + episode titles from `brianbuie/the-office`.
     """
-    dataset = load_dataset("jxm/the_office_lines")
-    hf_parts = []
-    for split_name in dataset.keys():
-        part = dataset[split_name].to_pandas()
-        part = part.rename(columns={"character": "speaker", "text": "line_text"}, errors="ignore")
-        part["source"] = f"jxm/{split_name}"
-        hf_parts.append(part)
+    cols = ["season", "episode", "title", "speaker", "line_text", "deleted", "source"]
+    df_hf = pd.DataFrame(columns=cols)
+    try:
+        from datasets import load_dataset
 
-    df_hf = pd.concat(hf_parts, ignore_index=True)
-    df_hf = df_hf.dropna(subset=["line_text", "speaker"]).copy()
-    df_hf["speaker"] = df_hf["speaker"].astype(str).str.strip().str.title()
-    df_hf["line_text"] = df_hf["line_text"].astype(str).str.strip()
-    df_hf = df_hf[df_hf["line_text"].ne("")].copy()
-    if "deleted" not in df_hf.columns:
-        df_hf["deleted"] = False
-    if "season" not in df_hf.columns:
-        df_hf["season"] = 0
-    if "episode" not in df_hf.columns:
-        df_hf["episode"] = 0
-    df_hf["title"] = ""
+        dataset = load_dataset("jxm/the_office_lines")
+        hf_parts = []
+        for split_name in dataset.keys():
+            part = dataset[split_name].to_pandas()
+            part = part.rename(columns={"character": "speaker", "text": "line_text"}, errors="ignore")
+            part["source"] = f"jxm/{split_name}"
+            hf_parts.append(part)
+
+        df_hf = pd.concat(hf_parts, ignore_index=True)
+        df_hf = df_hf.dropna(subset=["line_text", "speaker"]).copy()
+        df_hf["speaker"] = df_hf["speaker"].astype(str).str.strip().str.title()
+        df_hf["line_text"] = df_hf["line_text"].astype(str).str.strip()
+        df_hf = df_hf[df_hf["line_text"].ne("")].copy()
+        if "deleted" not in df_hf.columns:
+            df_hf["deleted"] = False
+        if "season" not in df_hf.columns:
+            df_hf["season"] = 0
+        if "episode" not in df_hf.columns:
+            df_hf["episode"] = 0
+        df_hf["title"] = ""
+    except Exception as exc:
+        print(f"Warning: could not load HuggingFace jxm/the_office_lines ({exc}). Falling back to brianbuie/the-office.")
 
     df_extra = pd.DataFrame()
     try:
         df_bb, ep_titles = _fetch_brianbuie_data()
         print(f"Fetched supplementary brianbuie/the-office dataset: {len(df_bb):,} rows across {len(ep_titles)} episodes.")
-        df_hf["title"] = [
-            ep_titles.get((int(s or 0), int(e or 0)), "")
-            for s, e in zip(df_hf["season"], df_hf["episode"])
-        ]
-        hf_keys = set(
-            _norm_key(spk, preprocess(txt))
-            for spk, txt in zip(df_hf["speaker"], df_hf["line_text"])
-        )
-        bb_keys = [
-            _norm_key(spk, preprocess(txt))
-            for spk, txt in zip(df_bb["speaker"], df_bb["line_text"])
-        ]
-        keep_mask = [k[1] != "" and k not in hf_keys for k in bb_keys]
-        df_extra = df_bb[keep_mask].copy()
-        print(f"Added {len(df_extra):,} unique supplementary lines (incl. deleted scenes).")
+        if len(df_hf):
+            df_hf["title"] = [
+                ep_titles.get((int(s or 0), int(e or 0)), "")
+                for s, e in zip(df_hf["season"], df_hf["episode"])
+            ]
+            hf_keys = set(
+                _norm_key(spk, preprocess(txt))
+                for spk, txt in zip(df_hf["speaker"], df_hf["line_text"])
+            )
+            bb_keys = [
+                _norm_key(spk, preprocess(txt))
+                for spk, txt in zip(df_bb["speaker"], df_bb["line_text"])
+            ]
+            keep_mask = [k[1] != "" and k not in hf_keys for k in bb_keys]
+            df_extra = df_bb[keep_mask].copy()
+            print(f"Added {len(df_extra):,} unique supplementary lines (incl. deleted scenes).")
+        else:
+            df_extra = df_bb.copy()
+            print(f"Using full brianbuie/the-office fallback ({len(df_extra):,} rows).")
     except Exception as exc:
+        if len(df_hf) == 0:
+            raise RuntimeError(f"Failed to load both HuggingFace and brianbuie datasets: {exc}") from exc
         print(f"Warning: could not fetch supplementary dataset ({exc}). Proceeding with HuggingFace dataset only.")
 
-    cols = ["season", "episode", "title", "speaker", "line_text", "deleted", "source"]
-    df = pd.concat([df_hf[cols], df_extra[cols]] if len(df_extra) else [df_hf[cols]], ignore_index=True)
+    parts = [p[cols] for p in (df_hf, df_extra) if len(p) > 0]
+    if not parts:
+        raise RuntimeError("No Office script rows were loaded from any dataset source.")
+    df = pd.concat(parts, ignore_index=True)
     df["clean_text"] = df["line_text"].apply(preprocess)
     df = df[df["clean_text"].ne("")].copy().reset_index(drop=True)
 
@@ -221,8 +266,11 @@ def load_data() -> pd.DataFrame:
     return df
 
 
-def eda_class_imbalance(df: pd.DataFrame, save_path: str = "eda_line_counts.png") -> pd.Series:
+def eda_class_imbalance(df: pd.DataFrame, save_path: str | None = None) -> pd.Series:
     """Plot top-15 character line counts to inspect class imbalance."""
+    _, plt, _ = _import_plotting()
+    if save_path is None:
+        save_path = os.path.join(BASE_DIR, "eda_line_counts.png")
     line_counts = df["speaker"].value_counts()
     fig, ax = plt.subplots(figsize=(13, 5))
     line_counts.head(15).plot(kind="bar", ax=ax, color="#0F2A44", edgecolor="white")
@@ -268,6 +316,7 @@ def build_tfidf(
         max_features=word_max_features,
         min_df=2,
         sublinear_tf=True,
+        dtype=np.float32,
         token_pattern=r"(?u)\b[\w']+\b|[!?]",
     )
     char_vec = TfidfVectorizer(
@@ -276,6 +325,7 @@ def build_tfidf(
         max_features=char_max_features,
         min_df=3,
         sublinear_tf=True,
+        dtype=np.float32,
     )
     tfidf = FeatureUnion([
         ("word", word_vec),
@@ -313,9 +363,12 @@ def reduce_svd(X_word, n_components: int = SVD_COMPONENTS) -> tuple[TruncatedSVD
 def elbow_and_silhouette(
     X_svd: np.ndarray,
     k_range: range = range(2, 11),
-    save_path: str = "clustering_elbow.png",
+    save_path: str | None = None,
 ) -> tuple[list[float], list[float]]:
     """Compute Elbow inertia and Silhouette score across k=2..10."""
+    _, plt, _ = _import_plotting()
+    if save_path is None:
+        save_path = os.path.join(BASE_DIR, "clustering_elbow.png")
     inertias, silhouettes = [], []
     for k in k_range:
         km = KMeans(n_clusters=k, random_state=42, n_init=10)
@@ -372,9 +425,12 @@ def save_cluster_plot(
     X_svd: np.ndarray,
     cluster_labels: np.ndarray,
     vibe_labels: dict[int, str] = VIBE_LABELS,
-    save_path: str = "clusters_pca_static.png",
+    save_path: str | None = None,
 ) -> None:
     """Save 2D SVD scatter plot of dialogue vibe clusters."""
+    _, plt, _ = _import_plotting()
+    if save_path is None:
+        save_path = os.path.join(BASE_DIR, "clusters_pca_static.png")
     X_2d = X_svd[:, :2]
     vibes = np.array([vibe_labels.get(c, f"Cluster {c}") for c in cluster_labels])
 
@@ -418,17 +474,34 @@ def split_data(X, X_svd: np.ndarray, y: np.ndarray, texts: pd.Series, test_size:
     )
 
 
+def _knn_predict_proba_batched(
+    model: KNeighborsClassifier,
+    X,
+    batch_size: int = 256,
+) -> np.ndarray:
+    """Predict KNN probabilities in bounded slices to avoid multi-GB distance matrices."""
+    chunks = []
+    n_rows = X.shape[0]
+    for start in range(0, n_rows, batch_size):
+        chunks.append(model.predict_proba(X[start:start + batch_size]).astype(np.float32))
+    return np.vstack(chunks)
+
+
 def run_knn_distance_study(
     X_tr,
     X_svd_tr_scaled: np.ndarray,
     y_tr: np.ndarray,
-    save_path: str = "knn_tuning.png",
+    save_path: str | None = None,
+    n_jobs: int = -1,
 ) -> dict:
     """
     Evaluate KNN across k ∈ [1, 5, 11, 25, 51, 101] and Distance Metrics
     (Euclidean L2, Manhattan L1 on scaled SVD-50, plus Cosine on TF-IDF)
     using a stratified validation holdout from training data.
     """
+    matplotlib, plt, _ = _import_plotting()
+    if save_path is None:
+        save_path = os.path.join(BASE_DIR, "knn_tuning.png")
     idx = np.arange(len(y_tr))
     tr_sub, val_sub = train_test_split(idx, test_size=2500, random_state=42, stratify=y_tr)
     # Cap training reference for fast Euclidean/Manhattan sweep on dense SVD
@@ -447,18 +520,19 @@ def run_knn_distance_study(
     }
 
     for k in k_values:
-        # Cosine on sparse TF-IDF
-        m_cos = KNeighborsClassifier(n_neighbors=k, metric="cosine", weights="distance", n_jobs=-1)
+        # Cosine on sparse TF-IDF (batched to keep RAM bounded)
+        m_cos = KNeighborsClassifier(n_neighbors=k, metric="cosine", weights="distance", n_jobs=n_jobs)
         m_cos.fit(X_tr[tr_sub], y_tr[tr_sub])
-        results["Cosine (TF-IDF)"].append(round(float(accuracy_score(y_tr[val_sub], m_cos.predict(X_tr[val_sub]))), 4))
+        cos_preds = _knn_predict_proba_batched(m_cos, X_tr[val_sub]).argmax(axis=1)
+        results["Cosine (TF-IDF)"].append(round(float(accuracy_score(y_tr[val_sub], cos_preds)), 4))
 
         # Euclidean L2 on scaled SVD-50
-        m_l2 = KNeighborsClassifier(n_neighbors=k, metric="euclidean", weights="distance", n_jobs=-1)
+        m_l2 = KNeighborsClassifier(n_neighbors=k, metric="euclidean", weights="distance", n_jobs=n_jobs)
         m_l2.fit(X_svd_tr_scaled[tr_sub_fast], y_tr[tr_sub_fast])
         results["Euclidean L2 (Scaled SVD)"].append(round(float(accuracy_score(y_tr[val_sub], m_l2.predict(X_svd_tr_scaled[val_sub]))), 4))
 
         # Manhattan L1 on scaled SVD-50
-        m_l1 = KNeighborsClassifier(n_neighbors=k, metric="manhattan", weights="distance", n_jobs=-1)
+        m_l1 = KNeighborsClassifier(n_neighbors=k, metric="manhattan", weights="distance", n_jobs=n_jobs)
         m_l1.fit(X_svd_tr_scaled[tr_sub_fast], y_tr[tr_sub_fast])
         results["Manhattan L1 (Scaled SVD)"].append(round(float(accuracy_score(y_tr[val_sub], m_l1.predict(X_svd_tr_scaled[val_sub]))), 4))
 
@@ -486,6 +560,8 @@ def train_slide_models(
     X_svd_train: np.ndarray,
     y_train: np.ndarray,
     n_classes: int,
+    n_jobs: int = -1,
+    progress_cb: Callable[[str], None] | None = None,
 ) -> tuple:
     """
     Train all slide-aligned models:
@@ -496,10 +572,15 @@ def train_slide_models(
       5. Random Forest (Bagging + Out-of-Bag evaluation on scaled SVD-50)
       6. Stacked XGBoost (3-Fold CV OOF stacking + Early Stopping)
     """
+    def _log(msg: str) -> None:
+        print(msg, flush=True)
+        if progress_cb is not None:
+            progress_cb(msg)
+
     scaler = StandardScaler()
     X_svd_tr_scaled = scaler.fit_transform(X_svd_train)
     joblib.dump(scaler, os.path.join(MODELS_DIR, "svd_scaler.joblib"))
-    print("Saved: svd_scaler.joblib")
+    print("Saved: svd_scaler.joblib", flush=True)
 
     # 3-fold stratified out-of-fold probabilities (prevents stacking overfitting)
     skf = StratifiedKFold(n_splits=3, shuffle=True, random_state=42)
@@ -508,34 +589,37 @@ def train_slide_models(
     oof_cnb = np.zeros((len(y_train), n_classes), dtype=np.float32)
     oof_knn = np.zeros((len(y_train), n_classes), dtype=np.float32)
 
-    print("Generating 3-fold out-of-fold probabilities for Stacking (LR, SVM, NB, KNN)...")
+    _log("Generating 3-fold out-of-fold probabilities for Stacking (LR, SVM, NB, KNN)...")
     for fold, (tr_i, va_i) in enumerate(skf.split(X_train, y_train), start=1):
         f_lr  = LogisticRegression(C=1.5, max_iter=1000, solver="lbfgs", random_state=42).fit(X_train[tr_i], y_train[tr_i])
         f_svc = CalibratedClassifierCV(LinearSVC(C=0.35, random_state=42), cv=3).fit(X_train[tr_i], y_train[tr_i])
         f_cnb = ComplementNB(alpha=0.4).fit(X_train[tr_i], y_train[tr_i])
-        f_knn = KNeighborsClassifier(n_neighbors=25, metric="cosine", weights="distance", n_jobs=-1).fit(X_train[tr_i], y_train[tr_i])
+        f_knn = KNeighborsClassifier(n_neighbors=25, metric="cosine", weights="distance", n_jobs=n_jobs).fit(X_train[tr_i], y_train[tr_i])
         oof_lr[va_i]  = f_lr.predict_proba(X_train[va_i])
         oof_svc[va_i] = f_svc.predict_proba(X_train[va_i])
         oof_cnb[va_i] = f_cnb.predict_proba(X_train[va_i])
-        oof_knn[va_i] = f_knn.predict_proba(X_train[va_i])
-        print(f"  OOF fold {fold}/3 complete")
+        oof_knn[va_i] = _knn_predict_proba_batched(f_knn, X_train[va_i])
+        _log(f"  OOF fold {fold}/3 complete")
+        del f_lr, f_svc, f_cnb, f_knn
+        gc.collect()
 
-    print("Fitting final base models on full training split...")
+    _log("Fitting final base models on full training split...")
     lr_model  = LogisticRegression(C=1.5, max_iter=1000, solver="lbfgs", random_state=42).fit(X_train, y_train)
     svc_model = CalibratedClassifierCV(LinearSVC(C=0.35, random_state=42), cv=3).fit(X_train, y_train)
     cnb_model = ComplementNB(alpha=0.4).fit(X_train, y_train)
-    knn_model = KNeighborsClassifier(n_neighbors=25, metric="cosine", weights="distance", n_jobs=-1).fit(X_train, y_train)
+    knn_model = KNeighborsClassifier(n_neighbors=25, metric="cosine", weights="distance", n_jobs=n_jobs).fit(X_train, y_train)
 
-    print("Fitting Random Forest (Bagging + Out-of-Bag score) on scaled SVD-50...")
+    _log("Fitting Random Forest (Bagging + Out-of-Bag score) on scaled SVD-50...")
     rf_model = RandomForestClassifier(
-        n_estimators=200,
-        max_depth=16,
+        n_estimators=120,
+        max_depth=12,
+        min_samples_leaf=5,
         oob_score=True,
         class_weight="balanced_subsample",
-        n_jobs=-1,
+        n_jobs=n_jobs,
         random_state=42,
     ).fit(X_svd_tr_scaled, y_train)
-    print(f"Random Forest Out-of-Bag (OOB) Accuracy: {rf_model.oob_score_:.4f}")
+    _log(f"Random Forest Out-of-Bag (OOB) Accuracy: {rf_model.oob_score_:.4f}")
 
     # Stacking Meta-Learner: XGBoost with Early Stopping
     meta_tr = np.hstack([oof_lr, oof_svc, oof_cnb, oof_knn])
@@ -553,6 +637,7 @@ def train_slide_models(
         eval_metric="mlogloss",
         random_state=42,
         tree_method="hist",
+        n_jobs=n_jobs,
         verbosity=0,
     )
     xgb_meta.fit(
@@ -562,7 +647,9 @@ def train_slide_models(
         verbose=False,
     )
     best_iter = int(getattr(xgb_meta, "best_iteration", xgb_meta.n_estimators))
-    print(f"Stacked XGBoost Early Stopping best_iteration: {best_iter} trees")
+    _log(f"Stacked XGBoost Early Stopping best_iteration: {best_iter} trees")
+    del oof_lr, oof_svc, oof_cnb, oof_knn, meta_tr, sw_tr
+    gc.collect()
 
     joblib.dump(lr_model,  os.path.join(MODELS_DIR, "logistic_regression.joblib"), compress=3)
     joblib.dump(svc_model, os.path.join(MODELS_DIR, "linear_svc.joblib"), compress=3)
@@ -570,7 +657,7 @@ def train_slide_models(
     joblib.dump(knn_model, os.path.join(MODELS_DIR, "knn_model.joblib"), compress=3)
     joblib.dump(rf_model,  os.path.join(MODELS_DIR, "random_forest.joblib"), compress=3)
     joblib.dump(xgb_meta,  os.path.join(MODELS_DIR, "xgboost_model.joblib"), compress=3)
-    print("Saved all 6 supervised model artifacts to models/")
+    _log("Saved all 6 supervised model artifacts to models/")
 
     return scaler, X_svd_tr_scaled, lr_model, svc_model, cnb_model, knn_model, rf_model, xgb_meta, best_iter
 
@@ -578,14 +665,18 @@ def train_slide_models(
 def compute_learning_curve(
     X_train,
     y_train,
-    save_path: str = "learning_curve.png",
+    save_path: str | None = None,
+    n_jobs: int = -1,
 ) -> None:
     """Plot and save the Learning Curve (Bias-Variance Tradeoff)."""
+    _, plt, _ = _import_plotting()
+    if save_path is None:
+        save_path = os.path.join(BASE_DIR, "learning_curve.png")
     train_sizes, train_scores, val_scores = learning_curve(
         LogisticRegression(C=1.5, max_iter=600, solver="lbfgs", random_state=42),
         X_train, y_train,
         train_sizes=np.linspace(0.15, 1.0, 6),
-        cv=3, scoring="f1_macro", n_jobs=-1,
+        cv=3, scoring="f1_macro", n_jobs=n_jobs,
     )
     train_mean, train_std = train_scores.mean(axis=1), train_scores.std(axis=1)
     val_mean,   val_std   = val_scores.mean(axis=1),   val_scores.std(axis=1)
@@ -616,13 +707,14 @@ def build_recommender_index(df_filtered: pd.DataFrame) -> dict:
     over unique lines (>= 3 words). Used strictly to recommend similar show
     quotes — NEVER overrides or alters ML speaker classification.
     """
-    mask = df_filtered["clean_text"].str.split().str.len() >= 3
+    mask = df_filtered["clean_text"].str.split().str.len().fillna(0).to_numpy() >= 3
     idx_df = df_filtered[mask].reset_index(drop=True)
 
     ret_vec = TfidfVectorizer(
         ngram_range=(1, 2),
         sublinear_tf=True,
         min_df=1,
+        dtype=np.float32,
         token_pattern=r"(?u)\b[\w']+\b",
     )
     matrix = ret_vec.fit_transform(idx_df["clean_text"])
@@ -661,12 +753,14 @@ def evaluate_models(
     texts_test: pd.Series,
     le: LabelEncoder,
     dataset_stats: dict,
+    generate_plots: bool = True,
+    n_jobs: int = -1,
 ) -> pd.DataFrame:
     """Evaluate all models on held-out test set, save plots, and export models/metrics.json."""
     y_score_lr  = lr_model.predict_proba(X_test)
     y_score_svc = svc_model.predict_proba(X_test)
     y_score_cnb = cnb_model.predict_proba(X_test)
-    y_score_knn = knn_model.predict_proba(X_test)
+    y_score_knn = _knn_predict_proba_batched(knn_model, X_test)
     y_score_rf  = rf_model.predict_proba(scaler.transform(X_svd_test))
 
     y_score_soft = 0.35 * y_score_lr + 0.30 * y_score_svc + 0.25 * y_score_cnb + 0.10 * y_score_knn
@@ -691,76 +785,86 @@ def evaluate_models(
     print("=" * 55)
     print(classification_report(y_test, y_pred_xgb, target_names=le.classes_))
 
-    # 1. Confusion Matrices
-    fig, axes = plt.subplots(1, 2, figsize=(16, 6))
-    for ax, preds, title in zip(
-        axes,
-        [y_pred_lr, y_pred_xgb],
-        ["Logistic Regression (Linear Baseline)", "Stacked XGBoost (Early Stopping)"],
-    ):
-        cm = confusion_matrix(y_test, preds)
-        sns.heatmap(
-            cm, annot=True, fmt="d", ax=ax,
-            xticklabels=le.classes_, yticklabels=le.classes_, cmap="Blues",
-        )
-        ax.set_title(title, fontsize=12)
-        ax.set_xlabel("Predicted")
-        ax.set_ylabel("Actual")
-        ax.tick_params(axis="x", rotation=45)
-    plt.suptitle("Confusion Matrices — Held-Out Test Split (100% Pure ML)", fontsize=13)
-    plt.tight_layout()
-    plt.savefig("confusion_matrices.png", dpi=110)
-    plt.close(fig)
-    print("Saved: confusion_matrices.png")
-
-    # 2. ROC Curves
     y_test_bin = label_binarize(y_test, classes=list(range(len(le.classes_))))
-    fig, axes = plt.subplots(1, 2, figsize=(16, 6))
-    colors = plt.cm.tab10.colors
-    for ax, scores, title in zip(
-        axes,
-        [y_score_lr, y_score_xgb],
-        ["Logistic Regression", "Stacked XGBoost"],
-    ):
-        for i, class_name in enumerate(le.classes_):
-            fpr, tpr, _ = roc_curve(y_test_bin[:, i], scores[:, i])
-            roc_auc_val = auc(fpr, tpr)
-            ax.plot(fpr, tpr, color=colors[i], lw=2, label=f"{class_name} (AUC={roc_auc_val:.2f})")
-        ax.plot([0, 1], [0, 1], "k--", lw=1.5, label="Random (0.50)")
-        ax.set_title(f"ROC Curves — {title}", fontsize=12)
-        ax.set_xlabel("False Positive Rate")
-        ax.set_ylabel("True Positive Rate")
-        ax.legend(fontsize=8, loc="lower right")
-        ax.grid(alpha=0.3)
-    plt.tight_layout()
-    plt.savefig("roc_curves.png", dpi=110)
-    plt.close(fig)
-    print("Saved: roc_curves.png")
 
-    # 3. Precision-Recall Curves (10_Evaluation_Metrics slides)
-    fig, axes = plt.subplots(1, 2, figsize=(16, 6))
-    for ax, scores, title in zip(
-        axes,
-        [y_score_lr, y_score_xgb],
-        ["Logistic Regression", "Stacked XGBoost"],
-    ):
-        for i, class_name in enumerate(le.classes_):
-            prec, rec, _ = precision_recall_curve(y_test_bin[:, i], scores[:, i])
-            ap = average_precision_score(y_test_bin[:, i], scores[:, i])
-            ax.plot(rec, prec, color=colors[i], lw=2, label=f"{class_name} (AP={ap:.2f})")
-        ax.set_title(f"Precision–Recall Curves — {title}", fontsize=12)
-        ax.set_xlabel("Recall")
-        ax.set_ylabel("Precision")
-        ax.legend(fontsize=8, loc="upper right")
-        ax.grid(alpha=0.3)
-    plt.tight_layout()
-    plt.savefig("pr_curves.png", dpi=110)
-    plt.close(fig)
-    print("Saved: pr_curves.png")
+    if generate_plots:
+        _, plt, sns = _import_plotting()
+        # 1. Confusion Matrices
+        fig, axes = plt.subplots(1, 2, figsize=(16, 6))
+        for ax, preds, title in zip(
+            axes,
+            [y_pred_lr, y_pred_xgb],
+            ["Logistic Regression (Linear Baseline)", "Stacked XGBoost (Early Stopping)"],
+        ):
+            cm = confusion_matrix(y_test, preds)
+            sns.heatmap(
+                cm, annot=True, fmt="d", ax=ax,
+                xticklabels=le.classes_, yticklabels=le.classes_, cmap="Blues",
+            )
+            ax.set_title(title, fontsize=12)
+            ax.set_xlabel("Predicted")
+            ax.set_ylabel("Actual")
+            ax.tick_params(axis="x", rotation=45)
+        plt.suptitle("Confusion Matrices — Held-Out Test Split (100% Pure ML)", fontsize=13)
+        plt.tight_layout()
+        cm_path = os.path.join(BASE_DIR, "confusion_matrices.png")
+        plt.savefig(cm_path, dpi=110)
+        plt.close(fig)
+        print(f"Saved: {cm_path}")
+
+        # 2. ROC Curves
+        fig, axes = plt.subplots(1, 2, figsize=(16, 6))
+        colors = plt.cm.tab10.colors
+        for ax, scores, title in zip(
+            axes,
+            [y_score_lr, y_score_xgb],
+            ["Logistic Regression", "Stacked XGBoost"],
+        ):
+            for i, class_name in enumerate(le.classes_):
+                fpr, tpr, _ = roc_curve(y_test_bin[:, i], scores[:, i])
+                roc_auc_val = auc(fpr, tpr)
+                ax.plot(fpr, tpr, color=colors[i], lw=2, label=f"{class_name} (AUC={roc_auc_val:.2f})")
+            ax.plot([0, 1], [0, 1], "k--", lw=1.5, label="Random (0.50)")
+            ax.set_title(f"ROC Curves — {title}", fontsize=12)
+            ax.set_xlabel("False Positive Rate")
+            ax.set_ylabel("True Positive Rate")
+            ax.legend(fontsize=8, loc="lower right")
+            ax.grid(alpha=0.3)
+        plt.tight_layout()
+        roc_path = os.path.join(BASE_DIR, "roc_curves.png")
+        plt.savefig(roc_path, dpi=110)
+        plt.close(fig)
+        print(f"Saved: {roc_path}")
+
+        # 3. Precision-Recall Curves (10_Evaluation_Metrics slides)
+        fig, axes = plt.subplots(1, 2, figsize=(16, 6))
+        for ax, scores, title in zip(
+            axes,
+            [y_score_lr, y_score_xgb],
+            ["Logistic Regression", "Stacked XGBoost"],
+        ):
+            for i, class_name in enumerate(le.classes_):
+                prec, rec, _ = precision_recall_curve(y_test_bin[:, i], scores[:, i])
+                ap = average_precision_score(y_test_bin[:, i], scores[:, i])
+                ax.plot(rec, prec, color=colors[i], lw=2, label=f"{class_name} (AP={ap:.2f})")
+            ax.set_title(f"Precision–Recall Curves — {title}", fontsize=12)
+            ax.set_xlabel("Recall")
+            ax.set_ylabel("Precision")
+            ax.legend(fontsize=8, loc="upper right")
+            ax.grid(alpha=0.3)
+        plt.tight_layout()
+        pr_path = os.path.join(BASE_DIR, "pr_curves.png")
+        plt.savefig(pr_path, dpi=110)
+        plt.close(fig)
+        print(f"Saved: {pr_path}")
 
     # 4. Permutation Feature Importance on Stacked XGBoost (DHBW_Ensemble Methods Slide 42)
     perm = permutation_importance(
-        xgb_meta, meta_te, y_test, n_repeats=5, random_state=42, scoring="f1_macro", n_jobs=-1
+        xgb_meta, meta_te, y_test,
+        n_repeats=5 if generate_plots else 3,
+        random_state=42,
+        scoring="f1_macro",
+        n_jobs=n_jobs,
     )
     n_c = len(le.classes_)
     group_names = ["Logistic Regression", "Calibrated SVM", "Complement Naive Bayes", "KNN (Cosine)"]
@@ -769,19 +873,21 @@ def evaluate_models(
         sl = slice(g_idx * n_c, (g_idx + 1) * n_c)
         perm_summary[g_name] = round(float(perm.importances_mean[sl].sum()), 4)
 
-    sorted_perm = sorted(perm_summary.items(), key=lambda kv: kv[1])
-    fig, ax = plt.subplots(figsize=(8, 4.5))
-    ax.barh([k for k, _ in sorted_perm], [v for _, v in sorted_perm], color=["#B45309", "#0F766E", "#1D4ED8", "#0F2A44"])
-    ax.set_title("Permutation Feature Importance — Stacked XGBoost Base Learners", fontsize=12)
-    ax.set_xlabel("Mean Macro-F1 Drop When Base Model Probabilities Are Shuffled")
-    ax.grid(axis="x", alpha=0.3)
-    plt.tight_layout()
-    plt.savefig("permutation_importance.png", dpi=110)
-    plt.close(fig)
-    print("Saved: permutation_importance.png")
+    if generate_plots:
+        sorted_perm = sorted(perm_summary.items(), key=lambda kv: kv[1])
+        fig, ax = plt.subplots(figsize=(8, 4.5))
+        ax.barh([k for k, _ in sorted_perm], [v for _, v in sorted_perm], color=["#B45309", "#0F766E", "#1D4ED8", "#0F2A44"])
+        ax.set_title("Permutation Feature Importance — Stacked XGBoost Base Learners", fontsize=12)
+        ax.set_xlabel("Mean Macro-F1 Drop When Base Model Probabilities Are Shuffled")
+        ax.grid(axis="x", alpha=0.3)
+        plt.tight_layout()
+        perm_path = os.path.join(BASE_DIR, "permutation_importance.png")
+        plt.savefig(perm_path, dpi=110)
+        plt.close(fig)
+        print(f"Saved: {perm_path}")
 
     # Summary Table across ALL models
-    long_mask = (texts_test.str.split().str.len() >= 6).values
+    long_mask = texts_test.str.split().str.len().fillna(0).to_numpy() >= 6
     prob_entries = [
         ("Logistic Regression", y_pred_lr, y_score_lr),
         ("Calibrated SVM (LinearSVC)", y_pred_svc, y_score_svc),
@@ -1143,44 +1249,75 @@ def predict_script(lines: list[str], artifacts: Artifacts, mode: str = "xgb") ->
 # Main — run the full slide-aligned pure-ML pipeline end-to-end
 # ===========================================================================
 
-def main() -> None:
+def main(
+    generate_plots: bool = True,
+    n_jobs: int = -1,
+    progress_cb: Callable[[str], None] | None = None,
+) -> None:
+    def _report(msg: str) -> None:
+        print(msg, flush=True)
+        if progress_cb is not None:
+            progress_cb(msg)
+
     os.makedirs(MODELS_DIR, exist_ok=True)
 
     # 1. Dual-source ingest & EDA (Class Imbalance)
+    _report("Loading The Office script datasets (HuggingFace + GitHub backup)...")
     df = load_data()
-    eda_class_imbalance(df)
+    total_raw = len(df)
+    if generate_plots:
+        eda_class_imbalance(df)
     df_filtered = filter_top_characters(df, TOP_N_CHARACTERS)
+    del df
+    gc.collect()
 
     # 2. Multi-view TF-IDF vectorization
+    _report(f"Building multi-view TF-IDF features across {len(df_filtered):,} unique Top-8 lines...")
     tfidf, X, le, y = build_tfidf(df_filtered, WORD_MAX_FEATS, CHAR_MAX_FEATS)
     word_vec = dict(tfidf.transformer_list)["word"]
     X_word = word_vec.transform(df_filtered["clean_text"])
 
     # 3. Unsupervised Learning (TruncatedSVD + K-Means Elbow & Silhouette)
+    _report("Fitting TruncatedSVD-50 and K-Means vibe clustering (k=5)...")
     svd_model, X_svd = reduce_svd(X_word, SVD_COMPONENTS)
-    elbow_and_silhouette(X_svd)
+    if generate_plots:
+        elbow_and_silhouette(X_svd)
     km_final, cluster_labels = fit_kmeans(X_svd, X_word, word_vec, N_CLUSTERS)
-    save_cluster_plot(X_svd, cluster_labels)
+    if generate_plots:
+        save_cluster_plot(X_svd, cluster_labels)
+    del svd_model, km_final, cluster_labels, X_word, word_vec
+    gc.collect()
 
     # 4. Content-Based Cosine Recommender index (strictly separate from classification)
+    _report("Building Content-Based Cosine Quote Recommender index...")
     build_recommender_index(df_filtered)
 
     # 5. Stratified 85/15 split
     X_tr, X_te, X_svd_tr, X_svd_te, y_tr, y_te, texts_tr, texts_te = split_data(
         X, X_svd, y, df_filtered["clean_text"], test_size=0.15
     )
+    total_modeled = len(df_filtered)
+    del X, X_svd, tfidf, df_filtered, texts_tr
+    gc.collect()
 
     # 6. Train all slide-aligned models & run KNN tuning study
+    _report("Training base models (LR, Calibrated SVM, Complement NB, KNN, Random Forest) & Stacked XGBoost...")
     scaler, X_svd_tr_scaled, lr_m, svc_m, cnb_m, knn_m, rf_m, xgb_meta, best_iter = train_slide_models(
-        X_tr, X_svd_tr, y_tr, len(le.classes_)
+        X_tr, X_svd_tr, y_tr, len(le.classes_), n_jobs=n_jobs, progress_cb=progress_cb
     )
-    knn_study = run_knn_distance_study(X_tr, X_svd_tr_scaled, y_tr)
-    compute_learning_curve(X_tr, y_tr)
+    if generate_plots:
+        knn_study = run_knn_distance_study(X_tr, X_svd_tr_scaled, y_tr, n_jobs=n_jobs)
+        compute_learning_curve(X_tr, y_tr, n_jobs=n_jobs)
+    else:
+        knn_study = {}
+    del X_tr, X_svd_tr, X_svd_tr_scaled
+    gc.collect()
 
     # 7. Evaluate & export all plots + metrics.json
+    _report("Evaluating models on held-out test set and exporting metrics.json...")
     dataset_stats = {
-        "total_raw_lines": int(len(df)),
-        "modeled_unique_lines": int(len(df_filtered)),
+        "total_raw_lines": int(total_raw),
+        "modeled_unique_lines": int(total_modeled),
         "train_lines": int(len(y_tr)),
         "test_lines": int(len(y_te)),
         "sources": [
@@ -1191,10 +1328,23 @@ def main() -> None:
     evaluate_models(
         scaler, lr_m, svc_m, cnb_m, knn_m, rf_m, xgb_meta, best_iter, knn_study,
         X_te, X_svd_te, y_te, texts_te, le, dataset_stats,
+        generate_plots=generate_plots, n_jobs=n_jobs,
     )
 
-    print("\nAll 100% pure-ML slide-aligned artifacts saved to models/.")
+    _report("All 100% pure-ML slide-aligned artifacts saved to models/.")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Train Dunder Mifflin pure-ML NLP models.")
+    parser.add_argument(
+        "--no-plots",
+        action="store_true",
+        help="Skip generating matplotlib diagnostic PNGs (faster, lower memory).",
+    )
+    parser.add_argument(
+        "--single-thread",
+        action="store_true",
+        help="Run with n_jobs=1 to minimize peak memory on constrained hosts.",
+    )
+    cli_args = parser.parse_args()
+    main(generate_plots=not cli_args.no_plots, n_jobs=1 if cli_args.single_thread else -1)
